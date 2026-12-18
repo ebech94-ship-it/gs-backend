@@ -15,9 +15,19 @@ app.use(express.json({ limit: '1mb' }));
 // Firebase Admin configuration
 const path = require('path');
 
-const serviceAccount = require(
-  path.resolve(process.env.FIREBASE_SERVICE_ACCOUNT_PATH)
-);
+let serviceAccount;
+
+if (process.env.FIREBASE_SERVICE_ACCOUNT) {
+  serviceAccount = JSON.parse(
+    process.env.FIREBASE_SERVICE_ACCOUNT
+  );
+} else if (process.env.FIREBASE_SERVICE_ACCOUNT_PATH) {
+  serviceAccount = require(
+    path.resolve(process.env.FIREBASE_SERVICE_ACCOUNT_PATH)
+  );
+} else {
+  throw new Error('Firebase service account configuration is missing.');
+}
 
 if (serviceAccount.private_key) {
   serviceAccount.private_key =
