@@ -110,6 +110,56 @@ async function verifyPassenger(req, res, next) {
   }
 }
 
+// Verify GodSpeed administrator
+async function verifyAdmin(req, res, next) {
+  try {
+    const authorization = req.headers.authorization || '';
+
+    if (!authorization.startsWith('Bearer ')) {
+      return res.status(401).json({
+        success: false,
+        message: 'Authentication token is missing.',
+      });
+    }
+
+    const token = authorization.substring(7);
+    const decoded = await admin.auth().verifyIdToken(token);
+
+    const profile = await db
+      .collection('users')
+      .doc(decoded.uid)
+      .get();
+
+    if (!profile.exists) {
+      return res.status(403).json({
+        success: false,
+        message: 'Admin profile not found.',
+      });
+    }
+
+    const data = profile.data();
+
+    if (
+      data.role !== 'godspeed_admin' ||
+      data.accountStatus === 'disabled'
+    ) {
+      return res.status(403).json({
+        success: false,
+        message: 'GodSpeed Admin access required.',
+      });
+    }
+
+    req.adminUser = decoded;
+    next();
+  } catch (error) {
+    console.error('Admin authentication error:', error.message);
+
+    return res.status(401).json({
+      success: false,
+      message: 'Admin authentication failed.',
+    });
+  }
+}
 // Upload one image as a private/authenticated Cloudinary asset
 function uploadToCloudinary(file, userId, side) {
   return new Promise((resolve, reject) => {
@@ -242,6 +292,156 @@ app.post(
       return res.status(500).json({
         success: false,
         message: 'Could not upload identity images.',
+      });
+    }
+  }
+);
+
+
+// Get secure identity document URLs for an administrator
+app.get(
+  '/api/admin/identity/:uid/images',
+  verifyAdmin,
+  async (req, res) => {
+    try {
+      const { uid } = req.params;
+
+      const snapshot = await db
+        .collection('identityVerifications')
+        .doc(uid)
+        .get();
+
+      if (!snapshot.exists) {
+        return res.status(404).json({
+          success: false,
+          message: 'Verification record not found.',
+        });
+      }
+
+      const images = snapshot.data().images || {};
+      const secureImages = {};
+
+      for (const [key, image] of Object.entries(images)) {
+        if (!image?.publicId) continue;
+
+        const asset = await cloudinary.api.resource(image.publicId, {
+          resource_type: 'image',
+          type: 'authenticated',
+        });
+
+        secureImages[key] = cloudinary.utils.private_download_url(
+          image.publicId,
+          asset.format,
+          {
+            resource_type: 'image',
+            type: 'authenticated',
+            expires_at: Math.floor(Date.now() / 1000) + 300,
+          }
+        );
+      }
+
+      return res.json({
+        success: true,
+        images: secureImages,
+      });
+    } catch (error) {
+      console.error('Admin image access error:', error);
+
+      return res.status(500).json({
+        success: false,
+        message: 'Could not access identity documents.',
+      });
+    }
+  }
+);
+
+// Approve or reject a passenger's identity verification
+app.post(
+  '/api/admin/identity/:uid/review',
+  verifyAdmin,
+  async (req, res) => {
+    try {
+      const { uid } = req.params;
+      const { decision, reason } = req.body;
+
+      if (!['verified', 'rejected'].includes(decision)) {
+        return res.status(400).json({
+          success: false,
+          message: 'Invalid review decision.',
+        });
+      }
+
+      if (
+        decision === 'rejected' &&
+        (!reason || !reason.trim())
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: 'A rejection reason is required.',
+        });
+      }
+
+      const verificationRef = db
+        .collection('identityVerifications')
+        .doc(uid);
+
+      const userRef = db
+        .collection('users')
+        .doc(uid);
+
+      await db.runTransaction(async (transaction) => {
+        const verification = await transaction.get(verificationRef);
+        const user = await transaction.get(userRef);
+
+        if (!verification.exists || !user.exists) {
+          throw new Error('Passenger or verification record not found.');
+        }
+
+        if (user.data().role !== 'passenger') {
+          throw new Error('This account is not a passenger.');
+        }
+
+        if (verification.data().status !== 'pending') {
+          throw new Error('This verification is no longer pending.');
+        }
+
+        const update = {
+          status: decision,
+          reviewedBy: req.adminUser.uid,
+          reviewedAt: admin.firestore.FieldValue.serverTimestamp(),
+          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        };
+
+        if (decision === 'rejected') {
+          update.rejectionReason = reason.trim();
+        } else {
+          update.rejectionReason =
+            admin.firestore.FieldValue.delete();
+        }
+
+        transaction.update(verificationRef, update);
+
+        transaction.update(userRef, {
+  verificationStatus: decision,
+  identityVerified: decision === 'verified',
+  verificationUpdatedAt:
+    admin.firestore.FieldValue.serverTimestamp(),
+});
+      });
+
+      return res.json({
+        success: true,
+        message:
+          decision === 'verified'
+            ? 'Passenger successfully verified.'
+            : 'Passenger verification rejected.',
+      });
+    } catch (error) {
+      console.error('Identity review error:', error);
+
+      return res.status(400).json({
+        success: false,
+        message: error.message || 'Could not review verification.',
       });
     }
   }
