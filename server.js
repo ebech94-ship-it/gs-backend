@@ -47,7 +47,8 @@ cloudinary.config({
   api_secret: process.env.CLOUDINARY_API_SECRET,
 });
 
-// Receive images in memory; do not save ID documents to disk.
+
+// Receive identity documents in memory.
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: {
@@ -59,11 +60,12 @@ const upload = multer({
       'image/jpeg',
       'image/png',
       'image/webp',
+      'application/pdf',
     ];
 
     if (!allowed.includes(file.mimetype)) {
       return callback(
-        new Error('Only JPG, PNG and WEBP images are allowed.')
+        new Error('Only JPG, PNG, WEBP and PDF files are allowed.')
       );
     }
 
@@ -160,14 +162,22 @@ async function verifyAdmin(req, res, next) {
     });
   }
 }
-// Upload one image as a private/authenticated Cloudinary asset
+
+// Upload an identity document as a private/authenticated Cloudinary asset.
 function uploadToCloudinary(file, userId, side) {
   return new Promise((resolve, reject) => {
+    const resourceType =
+      file.mimetype === 'application/pdf' ? 'raw' : 'image';
+
+    const extension = file.mimetype === 'application/pdf'
+      ? '.pdf'
+      : '';
+
     const stream = cloudinary.uploader.upload_stream(
       {
         folder: `godspeed-mobility/identity-verifications/${userId}`,
-        public_id: `${side}_${Date.now()}`,
-        resource_type: 'image',
+        public_id: `${side}_${Date.now()}${extension}`,
+        resource_type: resourceType,
         type: 'authenticated',
       },
       (error, result) => {
@@ -176,6 +186,9 @@ function uploadToCloudinary(file, userId, side) {
         resolve({
           publicId: result.public_id,
           assetId: result.asset_id,
+          resourceType: result.resource_type,
+          format: result.format,
+          mimeType: file.mimetype,
         });
       }
     );
@@ -183,6 +196,7 @@ function uploadToCloudinary(file, userId, side) {
     stream.end(file.buffer);
   });
 }
+
 
 // Health checks
 app.get('/', (req, res) => {
@@ -250,7 +264,10 @@ app.post(
           req.user.uid,
           'front'
         );
-        uploadedAssets.push(result.frontImage.publicId);
+       uploadedAssets.push({
+  publicId: result.frontImage.publicId,
+  resourceType: result.frontImage.resourceType,
+});
       }
 
       if (files.backImage?.[0]) {
@@ -259,7 +276,10 @@ app.post(
           req.user.uid,
           'back'
         );
-        uploadedAssets.push(result.backImage.publicId);
+    uploadedAssets.push({
+  publicId: result.frontImage.publicId,
+  resourceType: result.frontImage.resourceType,
+});
       }
 
       if (files.documentImage?.[0]) {
@@ -268,7 +288,10 @@ app.post(
           req.user.uid,
           'document'
         );
-        uploadedAssets.push(result.documentImage.publicId);
+      uploadedAssets.push({
+  publicId: result.frontImage.publicId,
+  resourceType: result.frontImage.resourceType,
+});
       }
 
       return res.json({
@@ -280,14 +303,16 @@ app.post(
       console.error('Identity upload error:', error);
 
       // Remove any assets uploaded before a failure.
-      await Promise.all(
-        uploadedAssets.map((publicId) =>
-          cloudinary.uploader.destroy(publicId, {
-            resource_type: 'image',
-            type: 'authenticated',
-          }).catch(() => null)
-        )
-      );
+      
+await Promise.all(
+  uploadedAssets.map((asset) =>
+    cloudinary.uploader.destroy(asset.publicId, {
+      resource_type: asset.resourceType,
+      type: 'authenticated',
+    }).catch(() => null)
+  )
+);
+
 
       return res.status(500).json({
         success: false,
@@ -299,6 +324,7 @@ app.post(
 
 
 // Get secure identity document URLs for an administrator
+
 app.get(
   '/api/admin/identity/:uid/images',
   verifyAdmin,
@@ -324,28 +350,45 @@ app.get(
       for (const [key, image] of Object.entries(images)) {
         if (!image?.publicId) continue;
 
-        const asset = await cloudinary.api.resource(image.publicId, {
-          resource_type: 'image',
-          type: 'authenticated',
-        });
+        const resourceType = image.resourceType || 'image';
 
-        secureImages[key] = cloudinary.utils.private_download_url(
+        const asset = await cloudinary.api.resource(
+          image.publicId,
+          {
+            resource_type: resourceType,
+            type: 'authenticated',
+          }
+        );
+
+        const url = cloudinary.utils.private_download_url(
           image.publicId,
           asset.format,
           {
-            resource_type: 'image',
+            resource_type: resourceType,
             type: 'authenticated',
             expires_at: Math.floor(Date.now() / 1000) + 300,
           }
         );
+
+        secureImages[key] = {
+          url,
+          resourceType,
+          format: asset.format,
+          mimeType: image.mimeType || (
+            resourceType === 'raw'
+              ? 'application/pdf'
+              : `image/${asset.format}`
+          ),
+        };
       }
 
       return res.json({
         success: true,
         images: secureImages,
       });
+
     } catch (error) {
-      console.error('Admin image access error:', error);
+      console.error('Admin document access error:', error);
 
       return res.status(500).json({
         success: false,
@@ -354,6 +397,7 @@ app.get(
     }
   }
 );
+
 
 // Approve or reject a passenger's identity verification
 app.post(
